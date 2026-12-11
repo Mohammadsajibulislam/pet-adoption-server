@@ -32,6 +32,7 @@ const client = new MongoClient(uri, {
 const db = client.db("petAdoption");
 const petsCollection = db.collection("pets");
 const requestsCollection = db.collection("requests");
+const subscribersCollection = db.collection("subscribers");
 
 client
   .connect()
@@ -86,6 +87,9 @@ const isValidEmail = (email) => {
   return emailRegex.test(email);
 };
 
+const escapeRegex = (value) =>
+  String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 const validateRequestData = (data) => {
   const errors = [];
   if (!data.petId || !isValidObjectId(data.petId)) {
@@ -116,7 +120,11 @@ app.get("/pets", async (req, res) => {
     const { search, species } = req.query;
     let query = {};
     if (search && typeof search === "string") {
-      query.name = { $regex: search, $options: "i" };
+      const term = escapeRegex(search.trim());
+      query.$or = [
+        { name: { $regex: term, $options: "i" } },
+        { breed: { $regex: term, $options: "i" } },
+      ];
     }
     if (species && species !== "all" && typeof species === "string") {
       query.species = { $in: [species] };
@@ -414,6 +422,102 @@ app.delete("/requests/:id", verifyToken, async (req, res) => {
   } catch (error) {
     console.error("Error cancelling request:", error);
     res.status(500).json({ message: "Failed to cancel request" });
+  }
+});
+
+// ──────────────────────────────────────
+// PUBLIC PLATFORM ROUTES
+// ──────────────────────────────────────
+
+// GET platform stats — public
+app.get("/stats", async (req, res) => {
+  try {
+    const [
+      totalPets,
+      availablePets,
+      adoptedPets,
+      totalRequests,
+      approvedRequests,
+      ownerCountResult,
+      recentAdoptions,
+    ] = await Promise.all([
+      petsCollection.countDocuments(),
+      petsCollection.countDocuments({ status: "available" }),
+      petsCollection.countDocuments({ status: "adopted" }),
+      requestsCollection.countDocuments(),
+      requestsCollection.countDocuments({ status: "approved" }),
+      // `distinct` is blocked by Atlas Server API v1 strict mode, so count
+      // unique owner emails with an aggregation instead.
+      petsCollection
+        .aggregate([
+          { $match: { ownerEmail: { $type: "string", $ne: "" } } },
+          { $group: { _id: "$ownerEmail" } },
+          { $count: "count" },
+        ])
+        .toArray(),
+      petsCollection
+        .find(
+          { status: "adopted" },
+          { projection: { name: 1, species: 1, imageUrl: 1 } }
+        )
+        .sort({ updatedAt: -1, createdAt: -1 })
+        .limit(6)
+        .toArray(),
+    ]);
+
+    res.json({
+      totalPets,
+      availablePets,
+      adoptedPets,
+      totalRequests,
+      approvedRequests,
+      owners: ownerCountResult?.[0]?.count || 0,
+      recentAdoptions: recentAdoptions.map((pet) => ({
+        _id: pet._id,
+        name: pet.name,
+        species: pet.species,
+        imageUrl: pet.imageUrl,
+      })),
+    });
+  } catch (error) {
+    console.error("Error fetching stats:", error);
+    res.status(500).json({ message: "Failed to fetch platform stats" });
+  }
+});
+
+// POST newsletter subscribe — public
+app.post("/subscribe", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const email =
+      typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+
+    if (!email || !isValidEmail(email)) {
+      return res
+        .status(400)
+        .json({ message: "Please provide a valid email address." });
+    }
+
+    const existing = await subscribersCollection.findOne({ email });
+    if (existing) {
+      return res
+        .status(200)
+        .json({ message: "You are already subscribed! 🐾" });
+    }
+
+    await subscribersCollection.insertOne({
+      name: name || null,
+      email,
+      createdAt: new Date(),
+    });
+
+    res
+      .status(201)
+      .json({ message: "Subscribed successfully! 🐾 Welcome to PawNest." });
+  } catch (error) {
+    console.error("Error subscribing:", error);
+    res.status(500).json({ message: "Failed to subscribe. Please try again." });
   }
 });
 
